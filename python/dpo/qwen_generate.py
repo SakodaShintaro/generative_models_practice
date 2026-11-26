@@ -33,10 +33,9 @@ class Request:
     """One press of the generate button, with every setting already checked."""
 
     prompt: str
-    # Condition images in order; empty for text-to-image.
+    # Condition images in order (at least one).
     image_paths: list[Path]
     scale: float
-    resolution: int
     seed: int
     num_inference_steps: int
     guidance_scale: float
@@ -76,7 +75,6 @@ def check_request(
     prompt: str,
     gallery: list[tuple[str, str | None]] | None,
     scale: float,
-    resolution: float,
     seed: float,
     num_inference_steps: float,
     guidance_scale: float,
@@ -86,8 +84,8 @@ def check_request(
     # (is wrong, message), checked in order.
     checks = [
         (not prompt.strip(), "プロンプトが空です"),
+        (not gallery_paths(gallery), "画像を指定してください"),
         (scale <= 0, "scale は正の値にしてください"),
-        (resolution <= 0, "resolution は正の整数にしてください"),
         (num_inference_steps <= 0, "steps は正の整数にしてください"),
         (seed < -1, "seed は -1 か 0 以上にしてください"),
     ]
@@ -98,7 +96,6 @@ def check_request(
         prompt=prompt.strip(),
         image_paths=gallery_paths(gallery),
         scale=scale,
-        resolution=int(resolution),
         seed=int(seed),
         num_inference_steps=int(num_inference_steps),
         guidance_scale=guidance_scale,
@@ -113,13 +110,11 @@ def gallery_paths(gallery: list[tuple[str, str | None]] | None) -> list[Path]:
     return [Path(path) for path, _caption in gallery]
 
 
-def describe_output(
-    gallery: list[tuple[str, str | None]] | None, scale: float, resolution: float
-) -> str:
+def describe_output(gallery: list[tuple[str, str | None]] | None, scale: float) -> str:
     """The output size for the current form, shown under the settings."""
     paths = gallery_paths(gallery)
-    if not paths:
-        return f"出力: {int(resolution)}x{int(resolution)} (t2i)"
+    if not paths or scale <= 0:
+        return ""
     with Image.open(paths[-1]) as image:
         width, height = image.size
     # Approximate: the pipeline picks the exact size, keeping the last image's aspect ratio.
@@ -177,16 +172,12 @@ class App:
         self.executor = ThreadPoolExecutor(max_workers=1)
 
     def run_pipeline(self, request: Request, seed: int, steps: Queue[int]) -> Image.Image:
-        if not request.image_paths:
-            images = None
-            output_resolution = request.resolution
-        else:
-            images = [Image.open(path).convert("RGB") for path in request.image_paths]
-            width, height = images[-1].size
-            # The pipeline keeps the last image's aspect ratio and makes the output area
-            # output_resolution^2, so a side of sqrt(width * height) * scale scales both sides of
-            # the last image by `scale`.
-            output_resolution = round(math.sqrt(width * height) * request.scale)
+        images = [Image.open(path).convert("RGB") for path in request.image_paths]
+        width, height = images[-1].size
+        # The pipeline keeps the last image's aspect ratio and makes the output area
+        # output_resolution^2, so a side of sqrt(width * height) * scale scales both sides of the
+        # last image by `scale`.
+        output_resolution = round(math.sqrt(width * height) * request.scale)
 
         # The pipeline warns about a negative prompt it would ignore, so only pass it with CFG on.
         use_cfg = request.guidance_scale > 1.0
@@ -214,7 +205,6 @@ class App:
         prompt: str,
         gallery: list[tuple[str, str | None]] | None,
         scale: float,
-        resolution: float,
         seed: float,
         num_inference_steps: float,
         guidance_scale: float,
@@ -225,18 +215,14 @@ class App:
             prompt,
             gallery,
             scale,
-            resolution,
             seed,
             num_inference_steps,
             guidance_scale,
             use_kv_cache,
         )
         seed_value = resolve_seed(request.seed)
-        if not request.image_paths:
-            timestamp = datetime.now(tz=UTC).astimezone().strftime("%Y%m%d_%H%M%S")
-            stem = f"qwen_{timestamp}"
-        else:
-            stem = f"{request.image_paths[-1].stem}_qwen{request.scale:g}x"
+        timestamp = datetime.now(tz=UTC).astimezone().strftime("%Y%m%d_%H%M%S")
+        stem = f"{request.image_paths[-1].stem}_{timestamp}"
 
         steps: Queue[int] = Queue()
         start = time.perf_counter()
@@ -259,7 +245,7 @@ class App:
             torch.cuda.empty_cache()
             message = f"生成に失敗しました: {error!r}"
             raise gr.Error(message) from error
-        generated = Generated(image, seed_value, f"{stem}_seed{seed_value}.png")
+        generated = Generated(image, seed_value, f"{stem}.png")
         elapsed = time.perf_counter() - start
         status = f"完了 (seed {seed_value}, {image.width}x{image.height}, {elapsed:.1f} 秒)"
         yield status, image, generated
@@ -272,7 +258,7 @@ class App:
             with gr.Row():
                 with gr.Column(scale=1):
                     images = gr.Gallery(
-                        label="画像 (複数可、空なら t2i。並び順が image1, image2, …。"
+                        label="画像 (1 枚以上、複数可。並び順が image1, image2, …。"
                         "出力の縦横比と scale は最後の画像が基準)",
                         type="filepath",
                         interactive=True,
@@ -281,12 +267,8 @@ class App:
                         height=IMAGE_HEIGHT // 2,
                     )
                     prompt = gr.Textbox(label="プロンプト", lines=8)
-                    with gr.Row():
-                        scale = gr.Slider(0.25, 4.0, value=1.0, step=0.05, label="scale (画像あり)")
-                        resolution = gr.Slider(
-                            256, 2048, value=1024, step=32, label="resolution (画像なし)"
-                        )
-                    output_info = gr.Markdown(describe_output(None, 1.0, 1024))
+                    scale = gr.Slider(0.25, 4.0, value=1.0, step=0.05, label="scale")
+                    output_info = gr.Markdown("")
                     with gr.Accordion("詳細設定", open=False):
                         with gr.Row():
                             num_inference_steps = gr.Slider(1, 100, value=40, step=1, label="steps")
@@ -308,7 +290,6 @@ class App:
                 prompt,
                 images,
                 scale,
-                resolution,
                 seed,
                 num_inference_steps,
                 guidance_scale,
@@ -316,8 +297,8 @@ class App:
             ]
             generate_button.click(self.on_generate, inputs, [status, output, latest])
             save_button.click(save_image, latest, status)
-            for component in (images, scale, resolution):
-                component.change(describe_output, [images, scale, resolution], output_info)
+            for component in (images, scale):
+                component.change(describe_output, [images, scale], output_info)
         return demo
 
 

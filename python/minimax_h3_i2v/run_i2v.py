@@ -195,7 +195,7 @@ def build_workflow(
                 "video": ["create_video", 0],
                 # Unique per run, so SaveVideo runs again even when everything upstream is cached.
                 "filename_prefix": output_prefix,
-                "format": "auto",
+                "format": "mp4",
                 "codec": "auto",
             },
         },
@@ -320,10 +320,7 @@ class ComfyServer:
         length = snap_length(request.seconds)
 
         timestamp = datetime.now(tz=UTC).astimezone().strftime("%Y%m%d_%H%M%S")
-        stem = (
-            f"{timestamp}_{request.image_path.stem}_{width}x{height}_"
-            f"{request.seconds:g}s_{request.steps}step_{request.scheduler}_seed{seed}"
-        )
+        stem = f"{request.image_path.stem}_{timestamp}"
         image_name = copy_to_comfy_input(request.image_path, "run_i2v_image")
         workflow = build_workflow(
             image_name=image_name,
@@ -349,7 +346,8 @@ class ComfyServer:
             for item in node_output["images"]
         ]
         assert len(saved) == 1, saved
-        video_path = self.work_dir / f"{stem}{saved[0].suffix}"
+        assert saved[0].suffix == ".mp4", saved
+        video_path = self.work_dir / f"{stem}.mp4"
         shutil.move(saved[0], video_path)
         yield f"完了 ({description}, {time.perf_counter() - start:.1f} 秒)"
         yield video_path
